@@ -11,6 +11,7 @@ import com.ledge.ledger.domain.Account;
 import com.ledge.ledger.domain.AccountKind;
 import com.ledge.ledger.domain.AccountNotFoundException;
 import com.ledge.ledger.domain.DuplicateSourceConflictException;
+import com.ledge.ledger.domain.InsufficientFundsException;
 import com.ledge.ledger.domain.InvalidEntryException;
 import com.ledge.ledger.domain.JournalEntry;
 import com.ledge.ledger.domain.PostingLine;
@@ -136,6 +137,41 @@ class LedgerServiceIntegrationTest {
                 debit(usd.id(), 100, "EUR"), credit(eur.id(), 100, "EUR"))))
                 .isInstanceOf(InvalidEntryException.class)
                 .hasMessageContaining("does not match");
+    }
+
+    @Test
+    void anyJournalEntryIsSubjectToTheOverdraftRuleNotOnlyTransfers() {
+        Account cash = account("PLATFORM", unique("p"), "cash", AccountKind.ASSET);
+        Account payable = account("MERCHANT", unique("m"), "payable", AccountKind.LIABILITY);
+
+        // Paying out a merchant we owe nothing would take payable below zero.
+        assertThatThrownBy(() -> post("payout", debit(payable.id(), 100, "USD"), credit(cash.id(), 100, "USD")))
+                .isInstanceOf(InsufficientFundsException.class);
+    }
+
+    @Test
+    void replayIsNotBlockedByABalanceThatChangedSinceTheOriginalPost() {
+        Account cash = account("PLATFORM", unique("p"), "cash", AccountKind.ASSET);
+        Account payable = account("MERCHANT", unique("m"), "payable", AccountKind.LIABILITY);
+        post("capture", debit(cash.id(), 100, "USD"), credit(payable.id(), 100, "USD"));
+
+        JournalEntry payout = entry("payout", unique("po"), debit(payable.id(), 100, "USD"), credit(cash.id(), 100, "USD"));
+        ledger.post(payout); // payable is now 0
+
+        // Retrying the payout must be a replay, not "insufficient funds".
+        assertThat(ledger.post(payout).replayed()).isTrue();
+    }
+
+    @Test
+    void cachedBalanceAlwaysEqualsSumOfPostings() {
+        String m = unique("merchant");
+        Account cash = account("PLATFORM", m, "cash", AccountKind.ASSET);
+        Account payable = account("MERCHANT", m, "payable", AccountKind.LIABILITY);
+        post("capture", debit(cash.id(), 700, "USD"), credit(payable.id(), 700, "USD"));
+        post("refund", debit(payable.id(), 200, "USD"), credit(cash.id(), 200, "USD"));
+
+        assertThat(balance(cash)).isEqualTo(repository.debitsMinusCredits(cash.id())).isEqualTo(500);
+        assertThat(repository.findBalanceDrift()).isEmpty();
     }
 
     @Test

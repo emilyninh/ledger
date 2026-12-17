@@ -45,13 +45,15 @@ public class LedgerController {
             @NotBlank String ownerId,
             @NotBlank String name,
             @NotNull AccountKind kind,
-            @NotBlank String currency) {
+            @NotBlank String currency,
+            Boolean overdraftAllowed) {
     }
 
     public record AccountResponse(UUID id, String ownerType, String ownerId, String name,
-                                  AccountKind kind, String currency, Long balance) {
+                                  AccountKind kind, String currency, boolean overdraftAllowed, Long balance) {
         static AccountResponse of(Account a, Long balance) {
-            return new AccountResponse(a.id(), a.ownerType(), a.ownerId(), a.name(), a.kind(), a.currency(), balance);
+            return new AccountResponse(a.id(), a.ownerType(), a.ownerId(), a.name(), a.kind(), a.currency(),
+                    a.overdraftAllowed(), balance);
         }
     }
 
@@ -76,7 +78,8 @@ public class LedgerController {
 
     @PostMapping("/accounts")
     public ResponseEntity<AccountResponse> createAccount(@Valid @RequestBody CreateAccountRequest req) {
-        Account account = ledger.createAccount(req.ownerType(), req.ownerId(), req.name(), req.kind(), req.currency());
+        Account account = ledger.createAccount(req.ownerType(), req.ownerId(), req.name(), req.kind(), req.currency(),
+                Boolean.TRUE.equals(req.overdraftAllowed()));
         return ResponseEntity.status(HttpStatus.CREATED).body(AccountResponse.of(account, 0L));
     }
 
