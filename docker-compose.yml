@@ -1,0 +1,14 @@
+# Local Postgres for running the app (tests use Testcontainers instead).
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ledge
+      POSTGRES_USER: ledge
+      POSTGRES_PASSWORD: ledge
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+volumes:
+  pgdata:
