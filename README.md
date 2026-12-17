@@ -3,7 +3,7 @@
 A double-entry payment ledger in the style of Stripe's internal ledger: every movement of money is
 an append-only, balanced journal entry, and the books provably balance.
 
-**Status:** week 1 of 4. Ledger core done. Next: transfers under concurrency, payments state machine,
+**Status:** week 1 of 4. Ledger core + transfers under concurrency done. Next: payments state machine,
 load-test numbers. See [`docs/adr`](docs/adr) for the design decisions.
 
 ## The rules
@@ -14,6 +14,10 @@ load-test numbers. See [`docs/adr`](docs/adr) for the design decisions.
    Corrections are reversal entries.
 3. **Money is an integer.** `long` minor units + currency code ([ADR 0002](docs/adr/0002-money-as-long-minor-units.md)).
 4. **Posting a business event twice is a no-op.** `UNIQUE(source_type, source_id)` ([ADR 0005](docs/adr/0005-idempotent-posting-by-source.md)).
+5. **No overdrafts, even under concurrency.** Accounts are locked in id order (`SELECT … FOR UPDATE`) before the funds check;
+   a DB `CHECK` is the backstop ([ADR 0006](docs/adr/0006-pessimistic-locking-and-cached-balances.md)).
+6. **Retries are safe.** `POST /v1/transfers` requires an `Idempotency-Key`; same key → same response, money moves once
+   ([ADR 0007](docs/adr/0007-idempotency-keys-single-transaction.md)).
 
 ## Example: a $100 charge with a $3 fee
 
@@ -35,7 +39,8 @@ POST /v1/ledger/journal-entries
 |---|---|
 | `POST /v1/ledger/accounts` | `{owner_type, owner_id, name, kind: ASSET\|LIABILITY\|REVENUE\|EXPENSE, currency}` |
 | `GET /v1/ledger/accounts/{id}` | Account plus balance, signed by its normal side |
-| `POST /v1/ledger/journal-entries` | 201 new · 200 replay · 409 same source, different postings · 422 unbalanced |
+| `POST /v1/ledger/journal-entries` | 201 new · 200 replay · 409 same source, different postings · 422 unbalanced / insufficient funds |
+| `POST /v1/transfers` | Header `Idempotency-Key` (required). `{from_account_id, to_account_id, amount, currency}` → 201; replay → same response + `Idempotent-Replayed: true`; 422 insufficient funds / key reused with a different body |
 
 ## Run it
 
@@ -58,6 +63,8 @@ docker compose up -d && ./mvnw spring-boot:run
 | `LedgerServiceIntegrationTest` | The design doc's charge → settle → refund → payout example ends with the right balances; replay and conflict behavior |
 | `LedgerDatabaseGuardsIntegrationTest` | Raw SQL that bypasses Java still cannot update/delete postings, commit an unbalanced entry, or mismatch currencies |
 | `LedgerApiIntegrationTest` | HTTP status codes and JSON shape |
+| `TransferConcurrencyIntegrationTest` | 1,000 concurrent 3¢ withdrawals from a 1,000¢ wallet: exactly 333 succeed, balance 1. 1,000 opposite-direction transfers: no deadlocks. Money conserved across a ring of wallets. Cached balances never drift |
+| `TransferIdempotencyIntegrationTest` | 50 simultaneous retries with one key → one transfer; key reuse with a different body → 422; failed requests don't burn the key |
 
 ## Stack
 Java 21 · Spring Boot 3.5 · Postgres 16 · Flyway · plain SQL via `JdbcClient` · JUnit 5 · jqwik · Testcontainers

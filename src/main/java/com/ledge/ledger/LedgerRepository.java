@@ -24,6 +24,14 @@ import org.springframework.stereotype.Repository;
 @Repository
 public class LedgerRepository {
 
+    /** An account plus its cached running total (ADR 0006). */
+    public record AccountRow(Account account, long debitsMinusCredits, long version) {
+        /** Balance on the account's normal side, e.g. +500 for a liability we owe. */
+        public long balance() {
+            return account.kind().balanceFrom(debitsMinusCredits);
+        }
+    }
+
     private final JdbcClient jdbc;
 
     public LedgerRepository(JdbcClient jdbc) {
@@ -34,8 +42,8 @@ public class LedgerRepository {
 
     public void insertAccount(Account account) {
         jdbc.sql("""
-                INSERT INTO ledger_accounts (account_id, owner_type, owner_id, name, kind, currency)
-                VALUES (:id, :ownerType, :ownerId, :name, :kind, :currency)
+                INSERT INTO ledger_accounts (account_id, owner_type, owner_id, name, kind, currency, overdraft_allowed)
+                VALUES (:id, :ownerType, :ownerId, :name, :kind, :currency, :overdraftAllowed)
                 """)
                 .param("id", account.id())
                 .param("ownerType", account.ownerType())
@@ -43,25 +51,51 @@ public class LedgerRepository {
                 .param("name", account.name())
                 .param("kind", account.kind().name())
                 .param("currency", account.currency())
+                .param("overdraftAllowed", account.overdraftAllowed())
                 .update();
     }
 
-    public Optional<Account> findAccount(UUID accountId) {
+    public Optional<AccountRow> findAccount(UUID accountId) {
         return jdbc.sql("SELECT * FROM ledger_accounts WHERE account_id = :id")
                 .param("id", accountId)
-                .query(LedgerRepository::mapAccount)
+                .query(LedgerRepository::mapAccountRow)
                 .optional();
     }
 
-    public Map<UUID, Account> findAccounts(Collection<UUID> accountIds) {
-        if (accountIds.isEmpty()) {
-            return Map.of();
-        }
-        return jdbc.sql("SELECT * FROM ledger_accounts WHERE account_id IN (:ids)")
+    /**
+     * Locks the given account rows until the transaction ends, and returns their current state.
+     *
+     * <p><b>ORDER BY account_id is the deadlock fix.</b> Postgres takes the row locks in the
+     * order rows come out of the sort. If every transaction locks in the same global order,
+     * two transfers A→B and B→A can never each hold one lock while waiting for the other.
+     *
+     * <p>Under READ COMMITTED, once the lock is granted Postgres returns the row's latest
+     * committed version, so the balance we read cannot be stale.
+     */
+    public Map<UUID, AccountRow> lockAccounts(Collection<UUID> accountIds) {
+        return jdbc.sql("""
+                SELECT * FROM ledger_accounts
+                WHERE account_id IN (:ids)
+                ORDER BY account_id
+                FOR UPDATE
+                """)
                 .param("ids", accountIds)
-                .query(LedgerRepository::mapAccount)
+                .query(LedgerRepository::mapAccountRow)
                 .list().stream()
-                .collect(Collectors.toMap(Account::id, Function.identity()));
+                .collect(Collectors.toMap(row -> row.account().id(), Function.identity()));
+    }
+
+    /** Moves the cached running total. Only called while the row is locked. */
+    public void applyDelta(UUID accountId, long debitsMinusCreditsDelta) {
+        jdbc.sql("""
+                UPDATE ledger_accounts
+                SET debits_minus_credits = debits_minus_credits + :delta,
+                    version = version + 1
+                WHERE account_id = :id
+                """)
+                .param("delta", debitsMinusCreditsDelta)
+                .param("id", accountId)
+                .update();
     }
 
     // ---------------------------------------------------------------- entries
@@ -128,7 +162,10 @@ public class LedgerRepository {
 
     // ---------------------------------------------------------------- balances
 
-    /** Sum of debits minus sum of credits for one account. 0 if it has no postings. */
+    /**
+     * Sum of debits minus sum of credits for one account, recomputed from postings.
+     * The slow, authoritative version of the cached column. Used by audits and tests.
+     */
     public long debitsMinusCredits(UUID accountId) {
         return jdbc.sql("""
                 SELECT COALESCE(SUM(CASE WHEN direction = 'DEBIT' THEN amount ELSE -amount END), 0)
@@ -156,13 +193,35 @@ public class LedgerRepository {
                 .list();
     }
 
-    private static Account mapAccount(ResultSet rs, int rowNum) throws SQLException {
-        return new Account(
+    /**
+     * Whole-ledger audit: accounts whose cached balance differs from the sum of their
+     * postings. Should always be empty. Non-empty means a write path forgot applyDelta.
+     */
+    public List<UUID> findBalanceDrift() {
+        return jdbc.sql("""
+                SELECT a.account_id
+                FROM ledger_accounts a
+                LEFT JOIN (
+                    SELECT account_id,
+                           SUM(CASE WHEN direction = 'DEBIT' THEN amount ELSE -amount END) AS total
+                    FROM ledger_postings
+                    GROUP BY account_id
+                ) p ON p.account_id = a.account_id
+                WHERE a.debits_minus_credits <> COALESCE(p.total, 0)
+                """)
+                .query(UUID.class)
+                .list();
+    }
+
+    private static AccountRow mapAccountRow(ResultSet rs, int rowNum) throws SQLException {
+        Account account = new Account(
                 rs.getObject("account_id", UUID.class),
                 rs.getString("owner_type"),
                 rs.getString("owner_id"),
                 rs.getString("name"),
                 AccountKind.valueOf(rs.getString("kind")),
-                rs.getString("currency"));
+                rs.getString("currency"),
+                rs.getBoolean("overdraft_allowed"));
+        return new AccountRow(account, rs.getLong("debits_minus_credits"), rs.getLong("version"));
     }
 }

@@ -35,6 +35,9 @@ class LedgerDatabaseGuardsIntegrationTest {
     @Autowired
     TransactionTemplate tx;
 
+    @Autowired
+    LedgerRepository repository;
+
     Account cash;
     Account payable;
 
@@ -125,6 +128,30 @@ class LedgerDatabaseGuardsIntegrationTest {
             insertEntry(entryId);
             insertPosting(entryId, cash.id(), "DEBIT", 0);
         })).hasStackTraceContaining("amount_check");
+    }
+
+    @Test
+    void databaseRejectsANegativeBalanceEvenIfJavaIsBypassed() {
+        // cash is an ASSET without overdraft: debits - credits must stay >= 0.
+        assertThatThrownBy(() -> jdbc.sql(
+                "UPDATE ledger_accounts SET debits_minus_credits = -1 WHERE account_id = :id")
+                .param("id", cash.id()).update())
+                .hasStackTraceContaining("ledger_accounts_no_overdraft");
+    }
+
+    @Test
+    void driftAuditCatchesACachedBalanceThatDisagreesWithPostings() {
+        postValidEntry(); // cash: +100 in both postings and cache
+        // Simulate a buggy write path that moves the cache without a posting.
+        jdbc.sql("UPDATE ledger_accounts SET debits_minus_credits = debits_minus_credits + 5 WHERE account_id = :id")
+                .param("id", cash.id()).update();
+
+        assertThat(repository.findBalanceDrift()).contains(cash.id());
+
+        // Put it back so other tests' whole-ledger audits stay clean.
+        jdbc.sql("UPDATE ledger_accounts SET debits_minus_credits = debits_minus_credits - 5 WHERE account_id = :id")
+                .param("id", cash.id()).update();
+        assertThat(repository.findBalanceDrift()).doesNotContain(cash.id());
     }
 
     // ------------------------------------------------------------- helpers
